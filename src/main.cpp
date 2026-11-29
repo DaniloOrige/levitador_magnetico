@@ -1,115 +1,56 @@
 #include <Arduino.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 
-const int pin_Hall = 34;
-const int pin_PWM = 25;
+// Configura o endereço I2C e o tamanho do display
+LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-// Parametros do On/Off
-float obj_baixo = 300.0;  // verificar quais valores botar na bancada
-float obj_alto = 100.0; 
-float Do = 0.65;     
+const int   PIN_ADC = 34;                 // ADC Vo
+const float RG = 1030.0, RB = 2160.0, R3 = 97.8; // resistores 
+const float G = 4.0 + 60000.0 / RG;  // ampflicacao de 58.545
+const float VREF = 2.5;                   // verificar aqui c multimetro
+const float A = 3.9083e-3, B = -5.775e-7; // coeficientes da conversao 
 
-float G = 0.0;
-float u_atual = 0.0;
-
-
-// Parametros do Sensor Hall
-float Vref = 3.3 / 2.0; // Tensão de repouso 
-const float sensi = 1.8e-3;   // Sensibilidade (1.8 mV/Gauss)
-const int n = 64;             // n de amostras para media
-
-// Parametros do PWM
-const float f_PWM = 5000.0;                  // freq pwm
-const int bits_PWM = 12;                     // resolução pwm
-const int int_PWM = (1 << bits_PWM) - 1;     // numero de bits em decimal
-
-
-// funções que vao ser usadas
-void setupPWM();
-float controlador(float y, float u_anterior);
-float estimarCampoBob(float duty_cycle);
-float ler_Hall(float duty_cycle);
-void writePWM(float u);
+float lerTemperatura() {
+  uint32_t soma = 0;
+  for (int i = 0; i < 64; i++) 
+  soma += analogReadMilliVolts(PIN_ADC);
+  float vo  = soma / (64.0 * 1000.0);
+  float vb  = (VREF * RB) / (RB + R3);
+  float va  = vb - vo / G;
+  float Rpt = RB * (VREF /   va - 1.0);
+  Serial.print("vo: "); Serial.print(vo);  Serial.print(" va: "); Serial.print(va); Serial.print(" Rpt: "); Serial.println(Rpt);
+  return (-A + sqrtf(A*A - 4*B*(1.0 - Rpt/100.0))) / (2*B);
+}
 
 void setup() {
   Serial.begin(115200);
-  analogReadResolution(12);
-  pinMode(pin_Hall, INPUT);
-  pinMode(pin_PWM, OUTPUT);
+  analogSetPinAttenuation(PIN_ADC, ADC_11db);
+ 
+  // Inicia a comunicação I2C nos pinos padrão do ESP32 (SDA = 21, SCL = 22)
+  Wire.begin(21, 22);
+  
+  lcd.init();      // Inicializa o display
+  lcd.backlight(); // Liga a luz de fundo
 
-  calibrarVref();
-  Serial.print("Calibração do Vref concluída. Se calibração foi feita com imâ ou bobina ligada, desligue-os e reinicie o ESP32 (botao EN) antes de iniciar o controle.");
-  Serial.print("Vref calibrado: ");
-  Serial.println(Vref, 4);
-  setupPWM();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Temperatura da");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Bobina ");
+  lcd.print((char)223); // Imprime '°' corretamente (colunas 0 a 9 ocupadas)
+  lcd.print("C:");
 }
 
-void setupPWM() {
-  // isso aqui verifica se a versão do core do arduino-esp32 é 3.0.0 ou superior, e usa a função correta para configurar o PWM
-  // meu note usa o 3.0.0 e o pc de casa o 2.0.0 e nao quero mudar 
-#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-  ledcAttach(pin_PWM, f_PWM, bits_PWM);
-#else
-  ledcSetup(0, f_PWM, bits_PWM);
-  ledcAttachPin(pin_PWM, 0);
-#endif
-}
-
-void calibrarVref() {
-  float soma = 0.0;
-  for (int i = 0; i < 200; i++) {
-    soma += analogReadMilliVolts(pin_Hall);
-    delay(1);
-  }
-  Vref = (soma / 200.0) / 1000.0;
-}
 
 void loop() {
-  G = ler_Hall(u_atual);
-  u_atual = controlador(G, u_atual);
-  writePWM(u_atual);
-}
+  Serial.println(lerTemperatura());
 
-float controlador(float y, float u_anterior) {
-  if (y >= obj_baixo) {
-    return Do;
-  } 
-  else if (y <= obj_alto) {
-    return 0.0;
-  } 
-  else {
-    return u_anterior;
-  }
-}
 
-float estimarCampoBob(float duty_cycle) {
-  // polinomio ajustado com regressao atraves do Rstudio
-  // medicoes foram feitas somente c bobina ativa variando duty cycle de 1 a 100%
-  // e medindo a tensao de saida do sensor hall
-  // depois foram ajustados modelos de regressao linear e polinomial de 2 e 3 grau, o melhor ajuste foi o polinomio de 3 grau
-
-  return duty_cycle * (0.0535771f + duty_cycle * (0.1089659f - 0.0973264f * duty_cycle));
-}
-
-float ler_Hall(float duty_cycle) {
-  float soma = 0.0;
-  for (int i = 0; i < n; i++) {
-    soma += analogReadMilliVolts(pin_Hall); //  faz uma media das leituras para reduzir ruido
-                                            // tanto de conversao quanto de leitura 
-  }
-  float hall_V = (soma / n) / 1000.0; // conversao p V
-  //float G_lido = (hall_V - Vref) / sensi;
-  float leitura_V = hall_V - estimarCampoBob(duty_cycle);
-  return (leitura_V - Vref) / sensi; // retorna o valor em Gauss
-}
-
-void writePWM(float u) {
-  // limita de 0 a 1 
-  u = constrain(u, 0.0, 1.0);
-  uint32_t duty = (uint32_t)(u * int_PWM);
-
-#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-  ledcWrite(pin_PWM, duty);
-#else
-  ledcWrite(0, duty);
-#endif
+  lcd.setCursor(11, 1);
+  lcd.print(lerTemperatura(), 2); 
+  lcd.print("  ");   
+  
+  delay(500);
 }
