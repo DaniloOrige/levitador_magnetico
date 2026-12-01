@@ -4,6 +4,20 @@
 #include <driver/adc.h>
 #include <esp_adc_cal.h>
 
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// Constantes do Pt100, GPIO 35 = ADC1_CHANNEL_7
+const float RG = 1030.0f, RB = 2160.0f, R3 = 97.8f;
+const float GANHO_INA = 4.0f + 60000.0f / RG;
+const float VREF_PT = 2.5f;
+const float A_PT = 3.9083e-3f, B_PT = -5.775e-7f;
+
+volatile float temp_bobina = 0.0f;  // compartilhada entre Core 1 e Core 0
+
+
+
+
 
 const int PIN_LED = 2;  // led para indicar operação automática do sistema
 
@@ -66,6 +80,48 @@ void onSerialRx() {
   }
 }
 
+// Tarefa que roda exclusivamente no Core 0 
+void taskLCD(void *pvParameters) {
+  Wire.begin(21, 22);
+  Wire.setClock(400000);  // I2C Fast Mode (400 kHz)
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Temperatura da");
+  lcd.setCursor(0, 1);
+  lcd.print("Bobina ");
+  lcd.print((char)223);
+  lcd.print("C:");
+
+  for (;;) {
+    float temp_atual = temp_bobina;  // copia valor mais recente
+    lcd.setCursor(11, 1);
+    lcd.print(temp_atual, 2);
+    lcd.print("  ");
+    vTaskDelay(pdMS_TO_TICKS(500));  // libera o Core 0 por 500 ms
+  }
+}
+
+
+void atualizarTemperaturaPasso() {
+  static uint32_t soma_pt = 0;
+  static uint8_t cont_pt = 0;
+
+  soma_pt += adc1_get_raw(ADC1_CHANNEL_7);  // lê 1 amostra no GPIO 35
+  if (++cont_pt >= 64) {
+    float mV = esp_adc_cal_raw_to_voltage(soma_pt / 64, &adc);
+    float vo = mV * 1e-3f;
+    float vb = (VREF_PT * RB) / (RB + R3);
+    float va = vb - vo / GANHO_INA;
+    float Rpt = RB * (VREF_PT / va - 1.0f);
+
+    temp_bobina = (-A_PT + sqrtf(A_PT * A_PT - 4.0f * B_PT * (1.0f - Rpt / 100.0f))) / (2.0f * B_PT);
+    soma_pt = 0;
+    cont_pt = 0;
+  }
+}
+
+
 
 void calibrarVref() {
   float soma = 0.0;
@@ -121,6 +177,9 @@ void setup() {
   adc1_config_width(ADC_WIDTH_BIT_12);
   adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_11);  // configura GPIO34
   esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adc);
+
+  adc1_config_channel_atten(ADC1_CHANNEL_7, ADC_ATTEN_DB_11); // temperatura pt100
+  xTaskCreatePinnedToCore(taskLCD, "TaskLCD", 4096, NULL, 1, NULL, 0);
   
   
   calibrarVref();
@@ -142,8 +201,7 @@ void loop() {
     enviaControle(0);
     i_f = integ = d_f = e_ant = 0;
     lp = 1;
-    x0 = lerPosicao(); //  define a posicao inicial, como bobina esta desligada
-    // equivale a posicao do ima no instante inicial 
+    x0 = lerPosicao(); //  define a posicao inicial
     t0 = millis();
     t_prox = micros();
   }
@@ -238,6 +296,10 @@ void loop() {
   enviaControle(u);
   i_f += coef_BOBINA * (duty - i_f);  // corrente estimada da bobina pela funcao de transferencia dela
   // i/D = 1/tau s + 1, discretizado 
+
+
+
+  atualizarTemperaturaPasso(); // atualiza temperatura no display
 
   if (++k % 5 == 0) Serial.printf("d,%u,%.2f,%.3f,0,%.2f\n", millis() - t0, x, duty, r);  
 // envia a cada 5 ciclos da malha uma linha de um CSV formatado para facilitar a analise dos dados em python
