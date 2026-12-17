@@ -7,6 +7,9 @@
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);  // endereço I2C (0x27 ou 0x3F), 16 colunas, 2 linhas
+
 // Constantes do Pt100, GPIO 35 = ADC1_CHANNEL_7
 const float RG = 1030.0f, RB = 2160.0f, R3 = 97.8f;
 const float GANHO_INA = 4.0f + 60000.0f / RG;
@@ -124,13 +127,16 @@ void atualizarTemperaturaPasso() {
 
 
 void calibrarVref() {
-  float soma = 0.0;
+  uint32_t soma = 0;
   for (int i = 0; i < 200; i++) {
-    soma += analogReadMilliVolts(34);  // GPIO34
+    soma += adc1_get_raw(ADC1_CHANNEL_6);  // GPIO 34 via driver nativo
     delay(1);
   }
-  Vref = (soma / 200.0);
+  Vref = esp_adc_cal_raw_to_voltage(soma / 200, &adc);
 }
+
+float compensarBobina();
+
 // posição do ímã (mm) quanto maior mais lnge da bobina esta
 float lerPosicao() {
   // 28 leituras ordenadas; média das 14 do meio (descarta picos do PWM)
@@ -157,7 +163,7 @@ float compensarBobina(){
 
 void enviaControle(float u) { // define o duty cycle do PWM com saturaçção
   duty = constrain(u, 0.0f, 1.0f);
-  ledcWrite(0, duty * 4095);
+  ledcWrite(25, duty * 4095);
 }
 
 void setup() {
@@ -165,8 +171,7 @@ void setup() {
   digitalWrite(PIN_LED, LOW);
 
 
-  ledcSetup(0, 10000, 12);
-  ledcAttachPin(25, 0);
+  ledcAttach(25, 10000, 12);
   enviaControle(0);
   pinMode(0, INPUT_PULLUP);  // botao de BOOT
 
@@ -278,9 +283,9 @@ void loop() {
 
   // lógica de anti wind up
   if (u >= 1.0f && e >= 0.0f) {
-    // saida saturou em 100% 
+    // controle saturou em 100% 
   } else if (u <= 0.0f && e <= 0.0f) {
-    // saida saturou em 0% 
+    // controle saturou em 0% 
   } else {
     integ += e * TS;
   }
